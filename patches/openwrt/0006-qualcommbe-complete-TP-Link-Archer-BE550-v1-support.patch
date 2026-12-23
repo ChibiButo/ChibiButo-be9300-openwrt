@@ -1,0 +1,1387 @@
+From 2b9e73d3f73f1e4ca4c5d1f9df263073497fa9e5 Mon Sep 17 00:00:00 2001
+From: Patrick Lawler <patricktlawler@gmail.com>
+Date: Mon, 28 Sep 2026 22:33:18 -0400
+Subject: [PATCH 6/6] qualcommbe: complete TP-Link Archer BE550 v1 support
+
+The TP-Link Archer BE550 (BE9300) is a tri-band Wi-Fi 7 router based on
+the Qualcomm IPQ9554.
+
+This builds on Alexandru Gagniuc's initial port, "[WIP] qualcommbe:
+add TP-Link Archer BE550". The DTS moves to
+target/linux/qualcommbe/dts, is updated for the 6.18 PCS/PHY
+bindings and gains the NAND layout, Wi-Fi, USB, the LED bar
+controller and the buttons. The device also gets UBI images for
+TP-Link's dual-slot bootloader, a web UI factory image and its MAC
+addresses.
+
+Hardware specification:
+  SoC        Qualcomm IPQ9554 (4x Cortex-A73)
+  RAM        1 GiB DDR (1600 MHz)
+  Flash      128 MiB SPI-NAND (Winbond W25N01GWZEIG)
+  WiFi       IPQ9574 integrated, 2.4 GHz (ath11k)
+             QCN6274 on PCIe, 5/6 GHz (ath12k)
+  Ethernet   4x 2.5G LAN (QCA8084), 1x 2.5G WAN (QCA8081)
+  LEDs       36-LED front bar behind an I2C microcontroller
+  Buttons    reset (GPIO44), LED (GPIO64)
+  UART       header JP1, 115200 8n1, 3.3V (do not connect VCC)
+  Power      12 VDC, 3.3 A
+
+Flash instructions:
+  From the stock firmware, no serial needed: in the TP-Link web UI
+  (http://192.168.0.1), go to Advanced > System > Firmware Update,
+  upload openwrt-...-squashfs-web-ui-factory.bin and click Upgrade.
+  The stock firmware writes it to its inactive slot and reboots into
+  OpenWrt at 192.168.1.1. Tested from stock 1.2.4.
+
+  Over the serial console: the stock bootloader is TP-Link's U-Boot
+  with two rootfs slots, and any key stops autoboot within one second.
+  Install from a RAM-booted initramfs:
+
+  1. Attach a 3.3V UART to JP1 and stop autoboot to reach the
+     "IPQ9574#" prompt.
+  2. Serve openwrt-...-initramfs-uImage.itb over TFTP and boot it:
+       setenv ipaddr 192.168.1.1
+       setenv serverip 192.168.1.2
+       tftpboot 0x50000000 openwrt-...-initramfs-uImage.itb
+       bootm 0x50000000
+  3. From the running initramfs, copy over and flash the sysupgrade
+     image:
+       sysupgrade -n openwrt-...-squashfs-sysupgrade.bin
+     It installs into the inactive slot and points the bootloader at
+     it, keeping the running slot as a fallback.
+
+  Revert to stock: at the "IPQ9574#" prompt, "setenv tp_boot_idx;
+  saveenv; reset" selects the other slot, or use TP-Link's reset-button
+  recovery web page (hold reset while powering on, http://192.168.0.1)
+  with an official signed image, then power-cycle once it reports
+  success.
+
+MAC address layout (base is the label MAC in the tp_data "default-mac"):
+  LAN      xx:xx:xx:xx:xx:b8  (label / base)
+  WAN      xx:xx:xx:xx:xx:b9  (base + 1)
+  2.4 GHz  xx:xx:xx:xx:xx:ba  (base + 2)
+  5 GHz    xx:xx:xx:xx:xx:bb  (base + 3)
+
+The QCN6274 is one phy with a 5 GHz and a 6 GHz radio and one MAC
+address. It is set to base + 3, and wifi-scripts derive the 6 GHz
+BSSIDs from it. Stock uses base + 4 for 6 GHz.
+
+Tested-by: Vladimir Bely <vlwwwwww@gmail.com>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Patrick Lawler <patricktlawler@gmail.com>
+---
+ .../uboot-envtools/files/qualcommbe_ipq95xx   |   3 +
+ package/firmware/ipq-wifi/Makefile            |   2 +
+ .../dts/ipq9554-archer-be550-v1.dts           | 641 ++++++++++++++++++
+ .../boot/dts/qcom/ipq9554-archer-be550-v1.dts | 324 ---------
+ target/linux/qualcommbe/image/ipq95xx.mk      |  36 +-
+ .../ipq95xx/base-files/etc/board.d/02_network |  25 +-
+ .../etc/hotplug.d/firmware/11-ath11k-caldata  |  25 +
+ .../etc/hotplug.d/firmware/11-ath12k-caldata  |   3 +
+ .../etc/hotplug.d/ieee80211/11_fix_wifi_mac   |  22 +
+ .../base-files/lib/preinit/09_mount_tp_data   |  32 +
+ .../base-files/lib/upgrade/platform.sh        |  51 ++
+ 11 files changed, 828 insertions(+), 336 deletions(-)
+ create mode 100644 target/linux/qualcommbe/dts/ipq9554-archer-be550-v1.dts
+ delete mode 100644 target/linux/qualcommbe/files/arch/arm64/boot/dts/qcom/ipq9554-archer-be550-v1.dts
+ create mode 100644 target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata
+ create mode 100644 target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+ create mode 100644 target/linux/qualcommbe/ipq95xx/base-files/lib/preinit/09_mount_tp_data
+
+diff --git a/package/boot/uboot-tools/uboot-envtools/files/qualcommbe_ipq95xx b/package/boot/uboot-tools/uboot-envtools/files/qualcommbe_ipq95xx
+index 15fc055e1d..1d2f238048 100644
+--- a/package/boot/uboot-tools/uboot-envtools/files/qualcommbe_ipq95xx
++++ b/package/boot/uboot-tools/uboot-envtools/files/qualcommbe_ipq95xx
+@@ -23,6 +23,9 @@ jiorouter,ax6000-jidu6911)
+ linksys,ln6001)
+ 	ubootenv_add_mmc "u_env" "" "0x0" "0x40000" "0x40000"
+ 	;;
++tplink,archer-be550-v1)
++	ubootenv_add_mtd "0:appsblenv" "0x0" "0x40000" "0x20000"
++	;;
+ esac
+ 
+ config_load ubootenv
+diff --git a/package/firmware/ipq-wifi/Makefile b/package/firmware/ipq-wifi/Makefile
+index 16c45df38f..4d5d4a1134 100644
+--- a/package/firmware/ipq-wifi/Makefile
++++ b/package/firmware/ipq-wifi/Makefile
+@@ -105,6 +105,7 @@ ALLWIFIBOARDS:= \
+ 	spectrum_sax1v1k \
+ 	tcl_linkhub-hh500v \
+ 	tplink_archer-ax55-v1 \
++	tplink_archer-be550-v1 \
+ 	tplink_archer-c59-v1 \
+ 	tplink_archer-c6-v2 \
+ 	tplink_archer-c60-v1 \
+@@ -332,6 +333,7 @@ $(eval $(call generate-ipq-wifi-package,skspruce_wia3300-20,SKSpruce WIA3300-20)
+ $(eval $(call generate-ipq-wifi-package,spectrum_sax1v1k,Spectrum SAX1V1K))
+ $(eval $(call generate-ipq-wifi-package,tcl_linkhub-hh500v,TCL LINKHUB HH500V))
+ $(eval $(call generate-ipq-wifi-package,tplink_archer-ax55-v1,TP-Link Archer AX55 v1))
++$(eval $(call generate-ipq-wifi-package,tplink_archer-be550-v1,TP-Link Archer BE550 v1))
+ $(eval $(call generate-ipq-wifi-package,tplink_archer-c59-v1,TP-Link Archer C59 V1))
+ $(eval $(call generate-ipq-wifi-package,tplink_archer-c6-v2,TP-Link Archer C6 V2))
+ $(eval $(call generate-ipq-wifi-package,tplink_archer-c60-v1,TP-Link Archer C60 V1))
+diff --git a/target/linux/qualcommbe/dts/ipq9554-archer-be550-v1.dts b/target/linux/qualcommbe/dts/ipq9554-archer-be550-v1.dts
+new file mode 100644
+index 0000000000..0cc8907e9f
+--- /dev/null
++++ b/target/linux/qualcommbe/dts/ipq9554-archer-be550-v1.dts
+@@ -0,0 +1,641 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR BSD-3-Clause)
++
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++
++#include "ipq9574.dtsi"
++
++#include <dt-bindings/clock/qcom,qca8k-nsscc.h>
++#include <dt-bindings/net/qcom,qca808x.h>
++#include <dt-bindings/reset/qcom,qca8k-nsscc.h>
++
++/ {
++	model = "TP-Link Archer BE550 v1";
++	compatible = "tplink,archer-be550-v1", "qcom,ipq9574";
++
++	aliases {
++		serial0 = &blsp1_uart2;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++		/*
++		 * TP-Link's U-Boot appends "ubi.mtd=rootfs[_1]
++		 * root=mtd:ubi_rootfs rootfstype=squashfs"; boot the
++		 * OpenWrt "rootfs" volume through ubiblock instead.
++		 */
++		bootargs-append = " root=/dev/ubiblock0_1";
++	};
++
++	clocks {
++		qca8k_uniphy1_rx312p5m: qca8k-uniphy1-rx312p5m {
++			compatible = "fixed-clock";
++			clock-frequency = <312500000>;
++			#clock-cells = <0>;
++		};
++
++		qca8k_uniphy1_tx312p5m: qca8k-uniphy1-tx312p5m {
++			compatible = "fixed-clock";
++			clock-frequency = <312500000>;
++			#clock-cells = <0>;
++		};
++	};
++
++	/* Integrated radio (WCSS) carve-outs after q6_region, as in the stock DTB */
++	reserved-memory {
++		m3-dump@4d600000 {
++			reg = <0x0 0x4d600000 0x0 0x100000>;
++			no-map;
++		};
++
++		q6-etr-dump@4d700000 {
++			reg = <0x0 0x4d700000 0x0 0x100000>;
++			no-map;
++		};
++
++		q6-caldb@4d800000 {
++			reg = <0x0 0x4d800000 0x0 0x500000>;
++			no-map;
++		};
++	};
++
++	keys {
++		compatible = "gpio-keys";
++		pinctrl-0 = <&keys_pins>;
++		pinctrl-names = "default";
++
++		button-reset {
++			label = "reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
++			debounce-interval = <60>;
++		};
++
++		button-led {
++			label = "led";
++			linux,code = <KEY_LIGHTS_TOGGLE>;
++			gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
++			debounce-interval = <60>;
++		};
++	};
++
++	/* stock "usb_enabled" GPIO, set high at boot: switches the USB port's VBUS */
++	regulator-usb-vbus {
++		compatible = "regulator-fixed";
++		regulator-name = "usb_vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-always-on;
++	};
++
++	/*
++	 * The stock DTB declares no USB PHY supplies and only configures MP5496
++	 * s1/s2/s4; model the PHY rails as fixed regulators, never RPM L2.
++	 */
++	regulator_fixed_3p3: s3300 {
++		compatible = "regulator-fixed";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-boot-on;
++		regulator-always-on;
++		regulator-name = "fixed_3p3";
++	};
++
++	regulator_fixed_1p8: s1800 {
++		compatible = "regulator-fixed";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-boot-on;
++		regulator-always-on;
++		regulator-name = "fixed_1p8";
++	};
++
++	regulator_fixed_0p925: s0925 {
++		compatible = "regulator-fixed";
++		regulator-min-microvolt = <925000>;
++		regulator-max-microvolt = <925000>;
++		regulator-boot-on;
++		regulator-always-on;
++		regulator-name = "fixed_0p925";
++	};
++};
++
++/* front panel LED microcontroller, as in the stock device tree */
++&blsp1_i2c3 {
++	pinctrl-0 = <&i2c3_pins>;
++	pinctrl-names = "default";
++	clock-frequency = <400000>;
++	status = "okay";
++
++	led-controller@50 {
++		compatible = "tplink,be550-ledbar";
++		reg = <0x50>;
++	};
++};
++
++&blsp1_uart2 {
++	pinctrl-0 = <&uart2_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++&mdio {
++	clock-frequency = <6250000>;
++	pinctrl-0 = <&mdio_pins>;
++	pinctrl-names = "default";
++	/* stock: phy-reset-gpio = <&tlmm 60 0 &tlmm 36 0> */
++	reset-gpios = <&tlmm 60 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	qca8k_nsscc: clock-controller@18 {
++		compatible = "qcom,qca8084-nsscc";
++		reg = <0x18>;
++		clocks = <&cmn_pll ETH0_50MHZ_CLK>,
++			 <0>,
++			 <0>,
++			 <0>,
++			 <0>,
++			 <&qca8k_uniphy1_rx312p5m>,
++			 <&qca8k_uniphy1_tx312p5m>;
++		#clock-cells = <1>;
++		#reset-cells = <1>;
++	};
++
++	ethernet-phy-package@1 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		compatible = "qcom,qca8084-package";
++		reg = <1>;
++		clocks = <&qca8k_nsscc NSS_CC_APB_BRIDGE_CLK>,
++			 <&qca8k_nsscc NSS_CC_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_SEC_CTRL_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_TLMM_CLK>,
++			 <&qca8k_nsscc NSS_CC_TLMM_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_CNOC_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_MDIO_AHB_CLK>;
++		clock-names = "apb_bridge",
++			      "ahb",
++			      "sec_ctrl_ahb",
++			      "tlmm",
++			      "tlmm_ahb",
++			      "cnoc_ahb",
++			      "mdio_ahb";
++		resets = <&qca8k_nsscc NSS_CC_GEPHY_FULL_ARES>;
++		qcom,phy-addr-fixup = <1 2 3 4 5 6 7>;
++		qcom,package-mode = <QCA808X_PCS1_10G_QXGMII_PCS0_UNUNSED>;
++
++		qca8084_0: ethernet-phy@1 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <1>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY0_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY0_SYS_ARES>;
++			qcom,xpcs-channel = <0>;
++		};
++
++		qca8084_1: ethernet-phy@2 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <2>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY1_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY1_SYS_ARES>;
++			qcom,xpcs-channel = <1>;
++		};
++
++		qca8084_2: ethernet-phy@3 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <3>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY2_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY2_SYS_ARES>;
++			qcom,xpcs-channel = <2>;
++		};
++
++		qca8084_3: ethernet-phy@4 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <4>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY3_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY3_SYS_ARES>;
++			qcom,xpcs-channel = <3>;
++		};
++
++		pcs-phy@6 {
++			compatible = "qcom,qca8k-pcs-phy";
++			reg = <6>;
++			clocks = <&qca8k_nsscc NSS_CC_SRDS1_SYS_CLK>,
++				 <&qca8k_uniphy1_tx312p5m>,
++				 <&qca8k_uniphy1_rx312p5m>;
++			clock-names = "pcs", "pcs_rx_root", "pcs_tx_root";
++			resets = <&qca8k_nsscc NSS_CC_SRDS1_SYS_ARES>;
++		};
++
++		xpcs-phy@7 {
++			compatible = "qcom,qca8k-xpcs-phy";
++			reg = <7>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			resets = <&qca8k_nsscc NSS_CC_XPCS_ARES>;
++
++			channel@0 {
++				reg = <0>;
++				clocks = <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_XGMII_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_XGMII_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC1_GEPHY0_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC1_GEPHY0_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC1_RX_CLK_SRC>,
++					 <&qca8k_nsscc NSS_CC_MAC1_TX_CLK_SRC>;
++				clock-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx",
++					      "rx_src",
++					      "tx_src";
++				resets = <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_XGMII_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_XGMII_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC1_SRDS1_CH0_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC1_GEPHY0_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC1_GEPHY0_TX_ARES>;
++				reset-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx";
++			};
++
++			channel@1 {
++				reg = <1>;
++				clocks = <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_XGMII_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_XGMII_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC2_GEPHY1_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC2_GEPHY1_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC2_RX_CLK_SRC>,
++					 <&qca8k_nsscc NSS_CC_MAC2_TX_CLK_SRC>;
++				clock-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx",
++					      "rx_src",
++					      "tx_src";
++				resets = <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_XGMII_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_XGMII_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC2_SRDS1_CH1_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC2_GEPHY1_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC2_GEPHY1_TX_ARES>;
++				reset-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx";
++			};
++
++			channel@2 {
++				reg = <2>;
++				clocks = <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_XGMII_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_XGMII_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC3_GEPHY2_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC3_GEPHY2_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC3_RX_CLK_SRC>,
++					 <&qca8k_nsscc NSS_CC_MAC3_TX_CLK_SRC>;
++				clock-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx",
++					      "rx_src",
++					      "tx_src";
++				resets = <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_XGMII_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_XGMII_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC3_SRDS1_CH2_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC3_GEPHY2_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC3_GEPHY2_TX_ARES>;
++				reset-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx";
++			};
++
++			channel@3 {
++				reg = <3>;
++				clocks = <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_XGMII_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_XGMII_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC4_GEPHY3_RX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC4_GEPHY3_TX_CLK>,
++					 <&qca8k_nsscc NSS_CC_MAC4_RX_CLK_SRC>,
++					 <&qca8k_nsscc NSS_CC_MAC4_TX_CLK_SRC>;
++				clock-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx",
++					      "rx_src",
++					      "tx_src";
++				resets = <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_XGMII_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_XGMII_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_TX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC4_SRDS1_CH3_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC4_GEPHY3_RX_ARES>,
++					 <&qca8k_nsscc NSS_CC_MAC4_GEPHY3_TX_ARES>;
++				reset-names = "xgmii_rx",
++					      "xgmii_tx",
++					      "xpcs_rx",
++					      "xpcs_tx",
++					      "port_rx",
++					      "port_tx";
++			};
++		};
++	};
++
++	/* stock boot log: qca808x PHY at 90000.mdio:0c */
++	qca8081: ethernet-phy@c {
++		compatible = "ethernet-phy-id004d.d101";
++		reg = <12>;
++		reset-assert-us = <10000>;
++		reset-deassert-us = <150000>;
++		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
++	};
++};
++
++&pcie2_phy {
++	status = "okay";
++};
++
++&pcie2 {
++	pinctrl-0 = <&pcie2_pins>;
++	pinctrl-names = "default";
++	perst-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	pcie@0 {
++		device_type = "pci";
++		reg = <0x0 0x0 0x0 0x0 0x0>;
++		bus-range = <0x01 0xff>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		ranges;
++
++		/* QCN6274, 5/6 GHz */
++		wifi@0 {
++			compatible = "pci17cb,1109";
++			reg = <0x10000 0x0 0x0 0x0 0x0>;
++			qcom,calibration-variant = "TP-Link-Archer-BE550-v1";
++		};
++	};
++};
++
++/* IPQ9554 has no UNIPHY1; stock: "UNIPHY 1 is not available on this SKU" */
++&pcs1 {
++	status = "disabled";
++};
++
++/* Integrated IPQ9554 radio (2.4 GHz) */
++&q6_region {
++	status = "okay";
++};
++
++&q6v5_wcss {
++	status = "okay";
++};
++
++&qcom_ppe {
++	ethernet-ports {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		port@1 {
++			reg = <1>;
++			label = "lan1";
++			phy-mode = "10g-qxgmii";
++			phy-handle = <&qca8084_0>;
++			pcs-handle = <&pcs0_ch0>;
++			clocks = <&nsscc NSS_CC_PORT1_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT1_RX_CLK>,
++				 <&nsscc NSS_CC_PORT1_TX_CLK>;
++			clock-names = "mac", "rx", "tx";
++			resets = <&nsscc PORT1_MAC_ARES>,
++				 <&nsscc PORT1_RX_ARES>,
++				 <&nsscc PORT1_TX_ARES>;
++			reset-names = "mac", "rx", "tx";
++		};
++
++		port@2 {
++			reg = <2>;
++			label = "lan2";
++			phy-mode = "10g-qxgmii";
++			phy-handle = <&qca8084_1>;
++			pcs-handle = <&pcs0_ch1>;
++			clocks = <&nsscc NSS_CC_PORT2_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT2_RX_CLK>,
++				 <&nsscc NSS_CC_PORT2_TX_CLK>;
++			clock-names = "mac", "rx", "tx";
++			resets = <&nsscc PORT2_MAC_ARES>,
++				 <&nsscc PORT2_RX_ARES>,
++				 <&nsscc PORT2_TX_ARES>;
++			reset-names = "mac", "rx", "tx";
++		};
++
++		port@3 {
++			reg = <3>;
++			label = "lan3";
++			phy-mode = "10g-qxgmii";
++			phy-handle = <&qca8084_2>;
++			pcs-handle = <&pcs0_ch2>;
++			clocks = <&nsscc NSS_CC_PORT3_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT3_RX_CLK>,
++				 <&nsscc NSS_CC_PORT3_TX_CLK>;
++			clock-names = "mac", "rx", "tx";
++			resets = <&nsscc PORT3_MAC_ARES>,
++				 <&nsscc PORT3_RX_ARES>,
++				 <&nsscc PORT3_TX_ARES>;
++			reset-names = "mac", "rx", "tx";
++		};
++
++		port@4 {
++			reg = <4>;
++			label = "lan4";
++			phy-mode = "10g-qxgmii";
++			phy-handle = <&qca8084_3>;
++			pcs-handle = <&pcs0_ch3>;
++			clocks = <&nsscc NSS_CC_PORT4_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT4_RX_CLK>,
++				 <&nsscc NSS_CC_PORT4_TX_CLK>;
++			clock-names = "mac", "rx", "tx";
++			resets = <&nsscc PORT4_MAC_ARES>,
++				 <&nsscc PORT4_RX_ARES>,
++				 <&nsscc PORT4_TX_ARES>;
++			reset-names = "mac", "rx", "tx";
++		};
++
++		port@6 {
++			reg = <6>;
++			label = "wan";
++			phy-mode = "sgmii";
++			managed = "in-band-status";
++			phy-handle = <&qca8081>;
++			pcs-handle = <&pcs2_ch0>;
++			clocks = <&nsscc NSS_CC_PORT6_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT6_RX_CLK>,
++				 <&nsscc NSS_CC_PORT6_TX_CLK>;
++			clock-names = "mac", "rx", "tx";
++			resets = <&nsscc PORT6_MAC_ARES>,
++				 <&nsscc PORT6_RX_ARES>,
++				 <&nsscc PORT6_TX_ARES>;
++			reset-names = "mac", "rx", "tx";
++		};
++	};
++};
++
++&qpic_bam {
++	status = "okay";
++};
++
++&qpic_nand {
++	pinctrl-0 = <&qpic_snand_default_state>;
++	pinctrl-names = "default";
++	status = "okay";
++
++	/* Winbond W25N01GWZEIG, 4-bit ECC per U-Boot and the stock DTB */
++	flash@0 {
++		compatible = "spi-nand";
++		reg = <0>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		nand-ecc-engine = <&qpic_nand>;
++		nand-ecc-strength = <4>;
++		nand-ecc-step-size = <512>;
++		nand-bus-width = <8>;
++
++		partitions {
++			compatible = "qcom,smem-part";
++		};
++	};
++};
++
++&rpm_requests {
++	regulators {
++		compatible = "qcom,rpm-mp5496-regulators";
++
++		ipq9574_s1: s1 {
++			regulator-min-microvolt = <725000>;
++			regulator-max-microvolt = <1075000>;
++		};
++	};
++};
++
++&sleep_clk {
++	clock-frequency = <32000>;
++};
++
++&tlmm {
++	i2c3_pins: i2c3-state {
++		pins = "gpio15", "gpio16";
++		function = "blsp3_i2c";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	keys_pins: keys-state {
++		pins = "gpio44", "gpio64";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++
++	pcie2_pins: pcie2-state {
++		pins = "gpio29";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-down;
++		output-low;
++	};
++
++	qpic_snand_default_state: qpic-snand-default-state {
++		clock-pins {
++			pins = "gpio5";
++			function = "qspi_clk";
++			drive-strength = <8>;
++			bias-disable;
++		};
++
++		cs-pins {
++			pins = "gpio4";
++			function = "qspi_cs";
++			drive-strength = <8>;
++			bias-disable;
++		};
++
++		data-pins {
++			pins = "gpio0", "gpio1", "gpio2", "gpio3";
++			function = "qspi_data";
++			drive-strength = <8>;
++			bias-disable;
++		};
++	};
++};
++
++&usb_0_dwc3 {
++	dr_mode = "host";
++};
++
++&usb_0_qmpphy {
++	vdda-pll-supply = <&regulator_fixed_1p8>;
++	vdda-phy-supply = <&regulator_fixed_0p925>;
++
++	status = "okay";
++};
++
++&usb_0_qusbphy {
++	vdd-supply = <&regulator_fixed_0p925>;
++	vdda-pll-supply = <&regulator_fixed_1p8>;
++	vdda-phy-dpdm-supply = <&regulator_fixed_3p3>;
++
++	status = "okay";
++};
++
++&usb3 {
++	status = "okay";
++};
++
++&wifi0 {
++	qcom,calibration-variant = "TP-Link-Archer-BE550-v1";
++	status = "okay";
++};
++
++/*
++ * The bootstrap pins select the XO frequency; the WiFi reference output is
++ * 48 MHz and xo_board_clk is 24 MHz (stock QSDK "xo" = 24 MHz).
++ */
++&ref_48mhz_clk {
++	clock-div = <1>;
++	clock-mult = <1>;
++};
++
++&xo_board_clk {
++	clock-div = <2>;
++	clock-mult = <1>;
++};
++
++&xo_clk {
++	clock-frequency = <48000000>;
++};
+diff --git a/target/linux/qualcommbe/files/arch/arm64/boot/dts/qcom/ipq9554-archer-be550-v1.dts b/target/linux/qualcommbe/files/arch/arm64/boot/dts/qcom/ipq9554-archer-be550-v1.dts
+deleted file mode 100644
+index 34dcd827fe..0000000000
+--- a/target/linux/qualcommbe/files/arch/arm64/boot/dts/qcom/ipq9554-archer-be550-v1.dts
++++ /dev/null
+@@ -1,324 +0,0 @@
+-// SPDX-License-Identifier: (GPL-2.0+)
+-/dts-v1/;
+-
+-#include "ipq9574.dtsi"
+-
+-#include <dt-bindings/gpio/gpio.h>
+-#include <dt-bindings/clock/qcom,qca8k-nsscc.h>
+-#include <dt-bindings/net/qcom,qca808x.h>
+-#include <dt-bindings/reset/qcom,qca8k-nsscc.h>
+-
+-/ {
+-	model = "TP-Link Archer BE550";
+-	compatible = "tplink,archer-be550-v1", "qcom,ipq9574";
+-
+-	aliases {
+-		serial0 = &blsp1_uart2;
+-	};
+-
+-	chosen {
+-		stdout-path = "serial0:115200n8";
+-	};
+-};
+-
+-&pcsuniphy1 {
+-	/* No uniphy1 for you! (ipq9554 doesn't have uniphy1) */
+-	status = "disabled";
+-};
+-
+-&mdio {
+-	pinctrl-0 = <&mdio_pins>;
+-	pinctrl-names = "default";
+-	phy-reset-gpio = <&tlmm 60 GPIO_ACTIVE_HIGH>;//,
+-			 //<&tlmm 36 GPIO_ACTIVE_HIGH>;
+-	status = "okay";
+-
+-	qca8k_nsscc: clock-controller@18 {
+-		compatible = "qcom,qca8084-nsscc";
+-		reg = <0x0d>;
+-		/* TODO: Which one is the correct reset gpio? */
+-		reset-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
+-
+-		clocks = <&xo_board_clk>, // <&pcs0_pll>,
+-			 <&pcsuniphy0 0>, // <&qca8k_uniphy0_rx>,
+-			 <&pcsuniphy0 1>, // <&qca8k_uniphy0_tx>,
+-			 <&pcsuniphy2 0>, // <&qca8k_uniphy1_rx>,
+-			 <&pcsuniphy2 1>, // <&qca8k_uniphy1_tx>,
+-			 <&cmn_pll 3>, // <&qca8k_uniphy1_rx312p5m>,
+-			 <&cmn_pll 3>; // <&qca8k_uniphy1_tx312p5m>;
+-		#clock-cells = <1>;
+-		#reset-cells = <1>;
+-		#power-domain-cells = <1>;
+-	};
+-
+-	ethernet-phy-package@0 {
+-		#address-cells = <1>;
+-		#size-cells = <0>;
+-		compatible = "qcom,qca8084-package";
+-		reg = <0>;
+-		clocks = <&qca8k_nsscc NSS_CC_APB_BRIDGE_CLK>,
+-			 <&qca8k_nsscc NSS_CC_AHB_CLK>,
+-			 <&qca8k_nsscc NSS_CC_SEC_CTRL_AHB_CLK>,
+-			 <&qca8k_nsscc NSS_CC_TLMM_CLK>,
+-			 <&qca8k_nsscc NSS_CC_TLMM_AHB_CLK>,
+-			 <&qca8k_nsscc NSS_CC_CNOC_AHB_CLK>,
+-			 <&qca8k_nsscc NSS_CC_MDIO_AHB_CLK>;
+-		clock-names = "apb_bridge",
+-			      "ahb",
+-			      "sec_ctrl_ahb",
+-			      "tlmm",
+-			      "tlmm_ahb",
+-			      "cnoc_ahb",
+-			      "mdio_ahb";
+-		resets = <&qca8k_nsscc NSS_CC_GEPHY_FULL_ARES>;
+-
+-		/* TODO: UPdate driver to use string:
+-		 * qcom,package-mode = "10g-qxgmii";
+-		 */
+-		qcom,package-mode = <QCA808X_PCS1_10G_QXGMII_PCS0_UNUNSED>;
+-
+-		qca8084_0: ethernet-phy@0 {
+-			compatible = "ethernet-phy-id004d.d180";
+-			reg = <1>;
+-			clocks = <&qca8k_nsscc NSS_CC_GEPHY0_SYS_CLK>;
+-			resets = <&qca8k_nsscc NSS_CC_GEPHY0_SYS_ARES>;
+-		};
+-		qca8084_1: ethernet-phy@1 {
+-			compatible = "ethernet-phy-id004d.d180";
+-			reg = <2>;
+-			clocks = <&qca8k_nsscc NSS_CC_GEPHY1_SYS_CLK>;
+-			resets = <&qca8k_nsscc NSS_CC_GEPHY1_SYS_ARES>;
+-		};
+-		qca8084_2: ethernet-phy@2 {
+-			compatible = "ethernet-phy-id004d.d180";
+-			reg = <3>;
+-			clocks = <&qca8k_nsscc NSS_CC_GEPHY2_SYS_CLK>;
+-			resets = <&qca8k_nsscc NSS_CC_GEPHY2_SYS_ARES>;
+-		};
+-		qca8084_3: ethernet-phy@3 {
+-			compatible = "ethernet-phy-id004d.d180";
+-			reg = <4>;
+-			clocks = <&qca8k_nsscc NSS_CC_GEPHY3_SYS_CLK>;
+-			resets = <&qca8k_nsscc NSS_CC_GEPHY3_SYS_ARES>;
+-		};
+-	};
+-
+-	qca8081_12: ethernet-phy@12 {
+-		reg = <12>;
+-	};
+-};
+-
+-&tlmm {
+-	qspi_nand_pins: qspi_nand_pins {
+-		qspi_clock {
+-			pins = "gpio5";
+-			function = "qspi_clk";
+-			drive-strength = <8>;
+-			bias-disable;
+-		};
+-
+-		qspi_cs {
+-			pins = "gpio4";
+-			function = "qspi_cs";
+-			drive-strength = <8>;
+-			bias-disable;
+-		};
+-
+-		qspi_data {
+-			pins = "gpio0", "gpio1", "gpio2", "gpio3";
+-			function = "qspi_data";
+-			drive-strength = <8>;
+-			bias-disable;
+-		};
+-	};
+-};
+-
+-&qpic_bam {
+-	status = "okay";
+-};
+-
+-&qpic_nand {
+-	pinctrl-0 = <&qspi_nand_pins>;
+-	pinctrl-names = "default";
+-	status = "okay";
+-
+-	nand@0 {
+-		compatible = "spi-nand";
+-		reg = <0>;
+-		#address-cells = <1>;
+-		#size-cells = <1>;
+-		nand-ecc-engine = <&qpic_nand>;
+-		nand-ecc-strength = <4>;
+-		nand-ecc-step-size = <512>;
+-
+-		partitions {
+-			compatible = "qcom,smem-part";
+-		};
+-	};
+-};
+-
+-&rpm_requests {
+-	regulators {
+-		compatible = "qcom,rpm-mp5496-regulators";
+-
+-		ipq9574_s1: s1 {
+-			regulator-min-microvolt = <725000>;
+-			regulator-max-microvolt = <1075000>;
+-		};
+-	};
+-};
+-
+-&qcom_ppe {
+-	status = "okay";
+-
+-	ethernet-ports {
+-		#address-cells = <1>;
+-		#size-cells = <0>;
+-
+-		port@1 {
+-			reg = <1>;
+-			phy-mode = "qsgmii";
+-			managed = "in-band-status";
+-			label = "lan1";
+-			phy-handle = <&qca8084_0>;
+-			pcs-handle = <&pcsuniphy0_ch0>;
+-			clocks = <&nsscc NSS_CC_PORT1_MAC_CLK>,
+-				 <&nsscc NSS_CC_PORT1_RX_CLK>,
+-				 <&nsscc NSS_CC_PORT1_TX_CLK>;
+-			clock-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-			resets = <&nsscc PORT1_MAC_ARES>,
+-				 <&nsscc PORT1_RX_ARES>,
+-				 <&nsscc PORT1_TX_ARES>;
+-			reset-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-		};
+-
+-		port@2 {
+-			reg = <2>;
+-			phy-mode = "qsgmii";
+-			managed = "in-band-status";
+-			label = "lan2";
+-			phy-handle = <&qca8084_1>;
+-			pcs-handle = <&pcsuniphy0_ch1>;
+-			clocks = <&nsscc NSS_CC_PORT2_MAC_CLK>,
+-				 <&nsscc NSS_CC_PORT2_RX_CLK>,
+-				 <&nsscc NSS_CC_PORT2_TX_CLK>;
+-			clock-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-			resets = <&nsscc PORT2_MAC_ARES>,
+-				 <&nsscc PORT2_RX_ARES>,
+-				 <&nsscc PORT2_TX_ARES>;
+-			reset-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-		};
+-
+-		port@3 {
+-			reg = <3>;
+-			phy-mode = "qsgmii";
+-			managed = "in-band-status";
+-			label = "lan3";
+-			phy-handle = <&qca8084_2>;
+-			pcs-handle = <&pcsuniphy0_ch2>;
+-			clocks = <&nsscc NSS_CC_PORT3_MAC_CLK>,
+-				 <&nsscc NSS_CC_PORT3_RX_CLK>,
+-				 <&nsscc NSS_CC_PORT3_TX_CLK>;
+-			clock-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-			resets = <&nsscc PORT3_MAC_ARES>,
+-				 <&nsscc PORT3_RX_ARES>,
+-				 <&nsscc PORT3_TX_ARES>;
+-			reset-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-		};
+-
+-		port@4 {
+-			reg = <4>;
+-			phy-mode = "qsgmii";
+-			managed = "in-band-status";
+-			label = "lan4";
+-			phy-handle = <&qca8084_3>;
+-			pcs-handle = <&pcsuniphy0_ch3>;
+-			clocks = <&nsscc NSS_CC_PORT4_MAC_CLK>,
+-				 <&nsscc NSS_CC_PORT4_RX_CLK>,
+-				 <&nsscc NSS_CC_PORT4_TX_CLK>;
+-			clock-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-			resets = <&nsscc PORT4_MAC_ARES>,
+-				 <&nsscc PORT4_RX_ARES>,
+-				 <&nsscc PORT4_TX_ARES>;
+-			reset-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-		};
+-
+-		port@6 {
+-			reg = <6>;
+-			phy-mode = "usxgmii";
+-			managed = "in-band-status";
+-			label = "wan";
+-			phy-handle = <&qca8081_12>;
+-			pcs-handle = <&pcsuniphy2_ch0>;
+-			clocks = <&nsscc NSS_CC_PORT6_MAC_CLK>,
+-				 <&nsscc NSS_CC_PORT6_RX_CLK>,
+-				 <&nsscc NSS_CC_PORT6_TX_CLK>;
+-			clock-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-			resets = <&nsscc PORT6_MAC_ARES>,
+-				 <&nsscc PORT6_RX_ARES>,
+-				 <&nsscc PORT6_TX_ARES>;
+-			reset-names = "port_mac",
+-				      "port_rx",
+-				      "port_tx";
+-		};
+-	};
+-};
+-
+-&pcie2_phy {
+-	status = "okay";
+-};
+-
+-&pcie2 {
+-	status = "okay";
+-	perst-gpio = <&tlmm 29 GPIO_ACTIVE_LOW>;
+-};
+-
+-&blsp1_uart2 {
+-        pinctrl-0 = <&uart2_pins>;
+-        pinctrl-names = "default";
+-        status = "okay";
+-};
+-
+-&sleep_clk {
+-	clock-frequency = <32000>;
+-};
+-
+-/*
+- * The clock tree follows:
+- *     xo_clk ->  ref_48mhz_clk -> xo_board_clk
+- *
+- * I have no ides what the original oscillator frequency is, but however we
+- * xo_clk and the multipliers, ref_48mhz_clk shoudl be 48 MHz.
+- */
+-&xo_clk {
+-	// clock-frequency = <48000000>;
+-	clock-frequency = <24000000>;
+-};
+-
+-&ref_48mhz_clk {
+-	clock-div = <1>;
+-	clock-mult = <2>;
+-};
+-
+-&xo_board_clk {
+-	clock-div = <2>;
+-	clock-mult = <1>;
+-};
+diff --git a/target/linux/qualcommbe/image/ipq95xx.mk b/target/linux/qualcommbe/image/ipq95xx.mk
+index 5711c490a5..288822db16 100644
+--- a/target/linux/qualcommbe/image/ipq95xx.mk
++++ b/target/linux/qualcommbe/image/ipq95xx.mk
+@@ -1,5 +1,7 @@
+ DTS_DIR := $(DTS_DIR)/qcom
+ 
++DEVICE_VARS += TPLINK_SUPPORT_STRING
++
+ define Device/8devices_kiwi-dvk
+ 	$(call Device/FitImage)
+ 	$(call Device/EmmcImage)
+@@ -125,15 +127,33 @@ TARGET_DEVICES += qcom_rdp433
+ 
+ define Device/tplink_archer-be550-v1
+ 	$(call Device/FitImageLzma)
++	$(call Device/UbiFit)
+ 	DEVICE_VENDOR := TP-Link
+-	DEVICE_MODEL := Archer BE550 v1
+-# 	DEVICE_VARIANT := AP-AL02-C4
+-# 	BOARD_NAME := ap-al02.1-c4
+-# 	DEVICE_DTS_CONFIG := config@rdp433
++	DEVICE_MODEL := Archer BE550
++	DEVICE_VARIANT := v1
++	DEVICE_DTS_CONFIG := config@al02-c11
+ 	SOC := ipq9554
+-# 	KERNEL_INSTALL := 1
+-# 	KERNEL_SIZE := 6096k
+-# 	IMAGE_SIZE := 25344k
+-	IMAGE/sysupgrade.bin := append-kernel | pad-to 64k | append-rootfs | pad-rootfs | check-size | append-metadata
++	BLOCKSIZE := 128k
++	PAGESIZE := 2048
++	IMAGE_SIZE := 43008k
++	NAND_SIZE := 128m
++	DEVICE_PACKAGES := kmod-ath11k-ahb ath11k-firmware-ipq9574 kmod-ath12k \
++		ath12k-firmware-qcn9274 ipq-wifi-tplink_archer-be550-v1 \
++		uboot-envtools kmod-leds-tplink-ledbar tplink-ledbar
++	IMAGES += web-ui-factory.bin
++	IMAGE/web-ui-factory.bin := append-ubi | tplink-image-2023
++	# web-ui-factory.bin is installed from the stock TP-Link web UI. The
++	# stock checker requires the support list to start with "SupportList:";
++	# it lists all nine stock regions.
++	TPLINK_SUPPORT_STRING := SupportList:\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:55530000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:43410000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:45550000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:41550000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:4A500000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:41530000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:53470000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:4B520000}\r\n\
++		{product_name:Archer BE550,product_ver:1.0.0,special_id:494E0000}\r\n
+ endef
+ TARGET_DEVICES += tplink_archer-be550-v1
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/etc/board.d/02_network b/target/linux/qualcommbe/ipq95xx/base-files/etc/board.d/02_network
+index 35ab329b11..df42c554f9 100644
+--- a/target/linux/qualcommbe/ipq95xx/base-files/etc/board.d/02_network
++++ b/target/linux/qualcommbe/ipq95xx/base-files/etc/board.d/02_network
+@@ -23,15 +23,13 @@ ipq95xx_setup_interfaces()
+ 	jiorouter,ax6000-jidu6711|\
+ 	jiorouter,ax6000-jidu6811|\
+ 	jiorouter,ax6000-jidu6911|\
+-	linksys,ln6001)
++	linksys,ln6001|\
++	tplink,archer-be550-v1)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+ 		;;
+ 	qcom,ipq9574-ap-al02-c7)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5" "wan"
+ 		;;
+-	tplink,archer-be550-v1)
+-		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+-		;;
+ 	*)
+ 		echo "Unsupported hardware. Network interfaces not initialized"
+ 		;;
+@@ -53,10 +51,29 @@ ipq95xx_setup_wlan()
+ 	esac
+ }
+ 
++ipq95xx_setup_macs()
++{
++	local board="$1"
++	local label_mac=""
++
++	case "$board" in
++	tplink,archer-be550-v1)
++		# factory MAC is 6 raw bytes in tp_data/default-mac, mounted
++		# read-only during preinit (see lib/preinit/09_mount_tp_data)
++		label_mac=$(get_mac_binary "/tmp/tp_data/default-mac" 0)
++		[ -n "$label_mac" ] || return
++		ucidef_set_interface_macaddr "lan" "$label_mac"
++		ucidef_set_interface_macaddr "wan" "$(macaddr_add "$label_mac" 1)"
++		ucidef_set_label_macaddr "$label_mac"
++		;;
++	esac
++}
++
+ board_config_update
+ board=$(board_name)
+ ipq95xx_setup_interfaces $board
+ ipq95xx_setup_wlan $board
++ipq95xx_setup_macs $board
+ board_config_flush
+ 
+ exit 0
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata b/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata
+new file mode 100644
+index 0000000000..2c744cbd91
+--- /dev/null
++++ b/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata
+@@ -0,0 +1,25 @@
++#!/bin/sh
++
++[ -e /lib/firmware/$FIRMWARE ] && exit 0
++
++. /lib/functions/caldata.sh
++. /lib/functions/system.sh
++
++board=$(board_name)
++
++case "$FIRMWARE" in
++"ath11k/IPQ9574/hw1.0/cal-ahb-c000000.wifi.bin")
++	case "$board" in
++	tplink,archer-be550-v1)
++		caldata_extract "0:art" 0x1000 0x20000
++		label_mac=$(get_mac_binary "/tmp/tp_data/default-mac" 0)
++		[ -n "$label_mac" ] && ath11k_patch_mac "$(macaddr_add "$label_mac" 2)" 0
++		ath11k_set_macflag
++		ath11k_remove_regdomain
++		;;
++	esac
++	;;
++*)
++	exit 1
++	;;
++esac
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath12k-caldata b/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath12k-caldata
+index 3bdb743a3d..08ced44b90 100644
+--- a/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath12k-caldata
++++ b/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/firmware/11-ath12k-caldata
+@@ -19,6 +19,9 @@ case "$FIRMWARE" in
+ 	askey,sbe1v1k)
+ 		caldata_extract_mmc "0:ART" 0x8a800 0x2d000
+ 		;;
++	tplink,archer-be550-v1)
++		caldata_extract "0:art" 0x8a800 0x2d000
++		;;
+ 	esac
+ 	;;
+ "ath12k/QCN9274/hw2.0/cal-pci-0003:01:00.0.bin")
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac b/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+new file mode 100644
+index 0000000000..ef0e71d3fa
+--- /dev/null
++++ b/target/linux/qualcommbe/ipq95xx/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+@@ -0,0 +1,22 @@
++[ "$ACTION" = "add" ] || exit 0
++
++. /lib/functions.sh
++. /lib/functions/system.sh
++
++board=$(board_name)
++
++case "$board" in
++tplink,archer-be550-v1)
++	# The QCN6274 (5 and 6 GHz on one phy) reports a placeholder MAC.
++	# 5 GHz uses base + 3; wifi-scripts derive the BSSIDs of the second
++	# radio of the phy (6 GHz) from that address (stock: base + 4).
++	# The 2.4 GHz radio gets its MAC via caldata instead.
++	case "$(readlink -f /sys${DEVPATH}/device)" in
++	*/0002:01:00.0)
++		label_mac=$(get_mac_binary "/tmp/tp_data/default-mac" 0)
++		[ -n "$label_mac" ] && \
++			macaddr_add "$label_mac" 3 > /sys${DEVPATH}/macaddress
++		;;
++	esac
++	;;
++esac
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/lib/preinit/09_mount_tp_data b/target/linux/qualcommbe/ipq95xx/base-files/lib/preinit/09_mount_tp_data
+new file mode 100644
+index 0000000000..7c9a8dadf6
+--- /dev/null
++++ b/target/linux/qualcommbe/ipq95xx/base-files/lib/preinit/09_mount_tp_data
+@@ -0,0 +1,32 @@
++#!/bin/sh
++# TP-Link keeps the factory MAC (6 raw bytes in "default-mac") in the
++# tp_data UBIFS volume. Attach and mount it read-only during preinit so
++# board.d and the firmware/ieee80211 hotplug scripts can read it.
++
++. /lib/functions.sh
++
++preinit_mount_tp_data() {
++	case "$(board_name)" in
++	tplink,archer-be550-v1)
++		;;
++	*)
++		return
++		;;
++	esac
++
++	# ubiattach lives in /usr/sbin, which the preinit PATH omits
++	local PATH="/usr/sbin:/usr/bin:$PATH"
++	local mtd_num ubi_num
++
++	mtd_num=$(find_mtd_index tp_data)
++	[ -n "$mtd_num" ] || return
++
++	ubi_num=$(ubiattach -m "$mtd_num" 2>/dev/null | \
++		sed -n 's/.*device number \([0-9]*\).*/\1/p')
++	[ -n "$ubi_num" ] || return
++
++	mkdir -p /tmp/tp_data
++	mount -t ubifs -o ro "ubi${ubi_num}:tp_data" /tmp/tp_data 2>/dev/null
++}
++
++boot_hook_add preinit_main preinit_mount_tp_data
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh b/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh
+index 14777f5277..4d6b7530bb 100644
+--- a/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh
++++ b/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh
+@@ -31,6 +31,29 @@ jiorouter_initial_setup() {
+ 	EOF
+ }
+ 
++remove_oem_ubi_volume() {
++	local oem_volume_name="$1"
++	local oem_ubivol
++	local mtdnum
++	local ubidev
++
++	mtdnum=$(find_mtd_index "$CI_UBIPART")
++	if [ ! "$mtdnum" ]; then
++		return
++	fi
++
++	ubidev=$(nand_find_ubi "$CI_UBIPART")
++	if [ ! "$ubidev" ]; then
++		ubiattach --mtdn="$mtdnum"
++		ubidev=$(nand_find_ubi "$CI_UBIPART")
++	fi
++
++	if [ "$ubidev" ]; then
++		oem_ubivol=$(nand_find_volume "$ubidev" "$oem_volume_name")
++		[ "$oem_ubivol" ] && ubirmvol "/dev/$ubidev" --name="$oem_volume_name"
++	fi
++}
++
+ platform_check_image() {
+ 	case "$(board_name)" in
+ 	jiorouter,ax6000-jidu6111|\
+@@ -93,6 +116,34 @@ platform_do_upgrade() {
+ 	linksys,ln6001)
+ 		ln6001_do_upgrade "$1" || return 1
+ 		;;
++	tplink,archer-be550-v1)
++		# stock shows its "upgrade" animation while flashing, unless the
++		# LEDs are switched off
++		for f in /sys/bus/i2c/drivers/tplink-ledbar/*/effect; do
++			[ -w "$f" ] && [ "$(cat "$f")" != off ] && echo upgrade > "$f"
++		done
++		# Dual boot: install into the inactive rootfs/rootfs_1 slot
++		# and point tp_boot_idx at it only once it is fully written.
++		# If the selected slot fails to load, TP-Link's U-Boot tries
++		# the other one but keeps the failed slot's ubi.mtd= in the
++		# bootargs, so an interrupted write must never be selected.
++		local idx=1
++		CI_UBIPART="rootfs_1"
++		if grep -q 'ubi.mtd=rootfs_1' /proc/cmdline; then
++			idx=0
++			CI_UBIPART="rootfs"
++		fi
++		# a slot last written by the stock firmware holds its
++		# "ubi_rootfs" volume, which would leave no room for ours
++		remove_oem_ubi_volume ubi_rootfs
++		sync
++		nand_do_flash_file "$1" || nand_do_upgrade_failed
++		fw_setenv tp_boot_idx $idx || {
++			echo "failed to set tp_boot_idx $idx"
++			nand_do_upgrade_failed
++		}
++		nand_do_upgrade_success
++		;;
+ 	*)
+ 		default_do_upgrade "$1"
+ 		;;

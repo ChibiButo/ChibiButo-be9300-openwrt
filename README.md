@@ -1,27 +1,16 @@
 # OpenWrt for TP-Link Archer BE9300 v1 (= Archer BE550 v1)
 
-This repo builds **OpenWrt PR [#25470](https://github.com/openwrt/openwrt/pull/25470)**
-(trickpattyFH20, on top of Alexandru Gagniuc's BE550 work), pinned to commit
-`5ca36819` exactly as its author tested it. One thing is added: the **TP-Link-signed
-5/6 GHz firmware** the PR says has to be supplied out of tree.
+Builds OpenWrt main (pinned, 2026-12-22) with the BE550 v1 port from
+[PR #25470](https://github.com/openwrt/openwrt/pull/25470) (`patches/openwrt/`), plus:
+`qcom,split-phy` for 5+6 GHz, TP-Link-signed QCN6274 firmware, the Archer BE9300
+support-list entry, Argon and Tailscale.
 
-Status: the PR's author reports everything working on stock **1.2.4**: all five
-2.5G ports, all three Wi-Fi bands, NAND, USB, the LED bar, buttons, and dual-slot
-sysupgrade. This repo's particular combination has **not been tested on hardware
-yet**. The PR is an unmerged draft.
+**uhttpd, dnsmasq, hostapd and the kernel come from the pinned commit.** To pick up
+security fixes, move `OPENWRT_SHA` in `.github/workflows/build.yml`; re-running the
+build unchanged does not update them.
 
-## Download
-
-**[Release be550-v1-pr25470-r1](https://github.com/ChibiButo/ChibiButo-be9300-openwrt/releases/tag/be550-v1-pr25470-r1)**
-(build run 39694362615). For the web-UI install, use
-`openwrt-qualcommbe-ipq95xx-tplink_archer-be550-v1-squashfs-web-ui-factory.bin`,
-which is 16,650,981 bytes with SHA-256
-`e41c91653b1bd846f68ccb2fa06f6fa39cff0f935d298bffdfc8a35b12bedf61`.
-
-Pre-flash checks on that file: the tplink2023 header size and MD5 are valid, the
-support list has all 9 regions including US `55530000`, and the UBI payload has
-128 KiB PEBs, 2 KiB pages, and `kernel` (vol 0) + `rootfs` (vol 1) volumes in
-127 PEBs (about 16.6 MB, which fits the 48 MB slot).
+Current images: see [Releases](https://github.com/ChibiButo/ChibiButo-be9300-openwrt/releases).
+**Do not use r1-r3:** their uhttpd has the critical flaw GHSA-788h-w5m4-j5xv.
 
 ## What gets built (Actions artifact `be9300-openwrt`)
 

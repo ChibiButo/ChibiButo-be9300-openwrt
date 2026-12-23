@@ -1,0 +1,530 @@
+From dab297514fabf20be11026bc3f49574b1be3f115 Mon Sep 17 00:00:00 2001
+From: Patrick Lawler <patricktlawler@gmail.com>
+Date: Mon, 28 Sep 2026 22:23:36 -0400
+Subject: [PATCH 3/6] tplink-ledbar: add TP-Link Archer BE550 LED bar driver
+ and service
+
+The Archer BE550's front panel is a bar of 36 white LEDs driven by a
+microcontroller on I2C (address 0x50) that offers a set of canned
+effects. Add a kernel driver (compatible "tplink,be550-ledbar") that
+exposes the effects through an "effect" sysfs attribute and reports the
+microcontroller firmware version. Only the version, mode and effect
+commands can be sent, so the microcontroller's firmware update can
+never be started from the driver.
+
+Add a service that drives the bar the way the stock firmware does: all
+LEDs on with internet (the wan interface up) and Wi-Fi, part of the bar
+without internet, breathing without Wi-Fi, a fast blink during WPS, the
+"chase" animation while booting or upgrading, and dark when switched
+off with the LED button. The effect selection lives in a conffile
+(/etc/ledbar/choose.sh) so it survives sysupgrade.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Patrick Lawler <patricktlawler@gmail.com>
+---
+ package/kernel/tplink-ledbar/Makefile         |  63 +++++
+ package/kernel/tplink-ledbar/files/choose.sh  |  20 ++
+ .../kernel/tplink-ledbar/files/ledbar.config  |   2 +
+ .../kernel/tplink-ledbar/files/ledbar.hotplug |   7 +
+ .../kernel/tplink-ledbar/files/ledbar.init    |  18 ++
+ package/kernel/tplink-ledbar/files/ledbar.sh  |  68 +++++
+ .../kernel/tplink-ledbar/files/lights_toggle  |  13 +
+ package/kernel/tplink-ledbar/src/Makefile     |   1 +
+ .../tplink-ledbar/src/leds-tplink-ledbar.c    | 240 ++++++++++++++++++
+ 9 files changed, 432 insertions(+)
+ create mode 100644 package/kernel/tplink-ledbar/Makefile
+ create mode 100644 package/kernel/tplink-ledbar/files/choose.sh
+ create mode 100644 package/kernel/tplink-ledbar/files/ledbar.config
+ create mode 100644 package/kernel/tplink-ledbar/files/ledbar.hotplug
+ create mode 100644 package/kernel/tplink-ledbar/files/ledbar.init
+ create mode 100644 package/kernel/tplink-ledbar/files/ledbar.sh
+ create mode 100644 package/kernel/tplink-ledbar/files/lights_toggle
+ create mode 100644 package/kernel/tplink-ledbar/src/Makefile
+ create mode 100644 package/kernel/tplink-ledbar/src/leds-tplink-ledbar.c
+
+diff --git a/package/kernel/tplink-ledbar/Makefile b/package/kernel/tplink-ledbar/Makefile
+new file mode 100644
+index 0000000000..d5e7f164e9
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/Makefile
+@@ -0,0 +1,63 @@
++#
++# This is free software, licensed under the GNU General Public License v2.
++# See /LICENSE for more information.
++#
++
++include $(TOPDIR)/rules.mk
++include $(INCLUDE_DIR)/kernel.mk
++
++PKG_NAME:=tplink-ledbar
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++PKG_LICENSE_FILES:=
++PKG_MAINTAINER:=Patrick Lawler <patricktlawler@gmail.com>
++
++include $(INCLUDE_DIR)/package.mk
++
++define KernelPackage/leds-tplink-ledbar
++  SUBMENU:=LED modules
++  TITLE:=TP-Link Archer BE550 LED bar support
++  FILES:=$(PKG_BUILD_DIR)/leds-tplink-ledbar.ko
++  AUTOLOAD:=$(call AutoProbe,leds-tplink-ledbar,1)
++  DEPENDS:=@TARGET_qualcommbe +kmod-i2c-core
++endef
++
++define KernelPackage/leds-tplink-ledbar/description
++  Driver for the front LED bar microcontroller of the TP-Link Archer BE550.
++endef
++
++define Package/tplink-ledbar
++  SECTION:=utils
++  CATEGORY:=Utilities
++  TITLE:=TP-Link Archer BE550 LED bar service
++  DEPENDS:=@TARGET_qualcommbe +kmod-leds-tplink-ledbar
++  PKGARCH:=all
++endef
++
++define Package/tplink-ledbar/description
++  Shows the router's state on the TP-Link Archer BE550 front LED bar
++  the way the stock firmware does.
++endef
++
++define Package/tplink-ledbar/conffiles
++/etc/config/ledbar
++/etc/ledbar/choose.sh
++endef
++
++define Package/tplink-ledbar/install
++	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/iface \
++		$(1)/etc/rc.button $(1)/etc/ledbar $(1)/usr/libexec
++	$(INSTALL_CONF) ./files/ledbar.config $(1)/etc/config/ledbar
++	$(INSTALL_BIN) ./files/ledbar.init $(1)/etc/init.d/ledbar
++	$(INSTALL_DATA) ./files/ledbar.hotplug $(1)/etc/hotplug.d/iface/50-ledbar
++	$(INSTALL_BIN) ./files/lights_toggle $(1)/etc/rc.button/lights_toggle
++	$(INSTALL_BIN) ./files/ledbar.sh $(1)/usr/libexec/ledbar
++	$(INSTALL_DATA) ./files/choose.sh $(1)/etc/ledbar/choose.sh
++endef
++
++define Build/Compile
++	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
++endef
++
++$(eval $(call KernelPackage,leds-tplink-ledbar))
++$(eval $(call BuildPackage,tplink-ledbar))
+diff --git a/package/kernel/tplink-ledbar/files/choose.sh b/package/kernel/tplink-ledbar/files/choose.sh
+new file mode 100644
+index 0000000000..3d0321c032
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/files/choose.sh
+@@ -0,0 +1,20 @@
++# Effect selection for the TP-Link Archer BE550 front LED bar, as on the
++# stock firmware: LEDs off > WPS > internet/Wi-Fi table.
++# Usage: ledbar_choose <internet> <wifi> <wps> <leds_off>
++# Each argument is 1 for true, anything else for false.
++# Prints one of: off wps on partial breathing partial-breathing
++ledbar_choose() {
++	if [ "$4" = 1 ]; then
++		echo off
++	elif [ "$3" = 1 ]; then
++		echo wps
++	elif [ "$1" = 1 ] && [ "$2" = 1 ]; then
++		echo on
++	elif [ "$2" = 1 ]; then
++		echo partial
++	elif [ "$1" = 1 ]; then
++		echo breathing
++	else
++		echo partial-breathing
++	fi
++}
+diff --git a/package/kernel/tplink-ledbar/files/ledbar.config b/package/kernel/tplink-ledbar/files/ledbar.config
+new file mode 100644
+index 0000000000..b68c789b4d
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/files/ledbar.config
+@@ -0,0 +1,2 @@
++config ledbar 'main'
++	option enabled '1'
+diff --git a/package/kernel/tplink-ledbar/files/ledbar.hotplug b/package/kernel/tplink-ledbar/files/ledbar.hotplug
+new file mode 100644
+index 0000000000..26981ddd28
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/files/ledbar.hotplug
+@@ -0,0 +1,7 @@
++[ "$INTERFACE" = wan ] || exit 0
++
++case "$ACTION" in
++ifup|ifdown)
++	/etc/init.d/ledbar reload
++	;;
++esac
+diff --git a/package/kernel/tplink-ledbar/files/ledbar.init b/package/kernel/tplink-ledbar/files/ledbar.init
+new file mode 100644
+index 0000000000..8e058748b7
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/files/ledbar.init
+@@ -0,0 +1,18 @@
++#!/bin/sh /etc/rc.common
++
++START=99
++USE_PROCD=1
++
++start_service() {
++	ls /sys/bus/i2c/drivers/tplink-ledbar/*/effect >/dev/null 2>&1 || return 0
++
++	procd_open_instance
++	procd_set_param command /usr/libexec/ledbar
++	procd_set_param respawn
++	procd_close_instance
++}
++
++reload_service() {
++	procd_running ledbar || return 0
++	procd_send_signal ledbar '*' USR1
++}
+diff --git a/package/kernel/tplink-ledbar/files/ledbar.sh b/package/kernel/tplink-ledbar/files/ledbar.sh
+new file mode 100644
+index 0000000000..72f4ea0689
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/files/ledbar.sh
+@@ -0,0 +1,68 @@
++#!/bin/sh
++# Shows the router's state on the TP-Link Archer BE550 front LED bar the way
++# the stock firmware does. The effect is chosen by ledbar_choose in
++# /etc/ledbar/choose.sh, a conffile kept across sysupgrade. SIGUSR1
++# (/etc/init.d/ledbar reload) forces an immediate update.
++
++trap : USR1
++
++. /usr/share/libubox/jshn.sh
++. /etc/ledbar/choose.sh
++
++EFFECT=$(ls /sys/bus/i2c/drivers/tplink-ledbar/*/effect 2>/dev/null | head -n 1)
++if [ -z "$EFFECT" ]; then
++	logger -t ledbar "LED bar driver not bound, exiting"
++	exit 0
++fi
++
++wan_up() {
++	local reply up
++
++	reply=$(ubus call network.interface.wan status 2>/dev/null)
++	[ -n "$reply" ] || return 1
++	json_load "$reply"
++	json_get_var up up
++	[ "$up" = 1 ]
++}
++
++# any hostapd BSS whose <method> reply has <field> = <value>
++hostapd_any() {
++	local obj reply val
++
++	for obj in $(ubus list 'hostapd.*' 2>/dev/null); do
++		reply=$(ubus call "$obj" "$1" 2>/dev/null)
++		[ -n "$reply" ] || continue
++		json_load "$reply"
++		json_get_var val "$2"
++		[ "$val" = "$3" ] && return 0
++	done
++	return 1
++}
++
++flag() {
++	"$@" && echo 1 || echo 0
++}
++
++current=
++failing=0
++
++while :; do
++	internet=$(flag wan_up)
++	wifi=$(flag hostapd_any get_status status ENABLED)
++	wps=$(flag hostapd_any wps_status pbc_status Active)
++	[ "$(uci -q get ledbar.main.enabled)" = 0 ] && off=1 || off=0
++
++	effect=$(ledbar_choose "$internet" "$wifi" "$wps" "$off")
++	if [ "$effect" != "$current" ]; then
++		if echo "$effect" > "$EFFECT" 2>/dev/null; then
++			current=$effect
++			failing=0
++		elif [ "$failing" = 0 ]; then
++			logger -t ledbar "failed to set effect $effect"
++			failing=1
++		fi
++	fi
++
++	sleep 2 &
++	wait $!
++done
+diff --git a/package/kernel/tplink-ledbar/files/lights_toggle b/package/kernel/tplink-ledbar/files/lights_toggle
+new file mode 100644
+index 0000000000..c506a77c14
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/files/lights_toggle
+@@ -0,0 +1,13 @@
++#!/bin/sh
++
++[ "${ACTION}" = "released" ] || exit 0
++
++if [ "$(uci -q get ledbar.main.enabled)" = 0 ]; then
++	uci set ledbar.main.enabled=1
++else
++	uci set ledbar.main.enabled=0
++fi
++uci commit ledbar
++/etc/init.d/ledbar reload
++
++return 0
+diff --git a/package/kernel/tplink-ledbar/src/Makefile b/package/kernel/tplink-ledbar/src/Makefile
+new file mode 100644
+index 0000000000..f680fb767d
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/src/Makefile
+@@ -0,0 +1 @@
++obj-m := leds-tplink-ledbar.o
+diff --git a/package/kernel/tplink-ledbar/src/leds-tplink-ledbar.c b/package/kernel/tplink-ledbar/src/leds-tplink-ledbar.c
+new file mode 100644
+index 0000000000..280f48b097
+--- /dev/null
++++ b/package/kernel/tplink-ledbar/src/leds-tplink-ledbar.c
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Driver for the front LED bar microcontroller of the TP-Link Archer BE550 v1.
++ *
++ * The microcontroller (I2C address 0x50) drives 36 white LEDs through its own
++ * LED driver chip and offers a set of canned effects. A command is a single
++ * byte write; replies, where there are any, come from a separate read.
++ *
++ * The microcontroller also implements a firmware update protocol (commands
++ * 0x30-0x32). This driver must never start it, so every write goes through
++ * tplink_ledbar_send(), which only accepts the commands used below.
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++
++#define TPLINK_LEDBAR_CMD_VERSION	0x20
++#define TPLINK_LEDBAR_CMD_MODE		0x21
++#define TPLINK_LEDBAR_CMD_EFFECT(i)	(0xa0 + (i))
++
++#define TPLINK_LEDBAR_MODE_APP		0x03
++#define TPLINK_LEDBAR_NOT_READY		0xff
++#define TPLINK_LEDBAR_VERSION_LEN	32
++
++#define TPLINK_LEDBAR_EFFECT_OFF	0
++#define TPLINK_LEDBAR_EFFECT_CHASE	1
++
++/* effect i is command 0xa0 + i, in this order */
++static const char * const tplink_ledbar_effects[] = {
++	"off", "chase", "on", "partial", "partial-breathing",
++	"breathing", "upgrade", "reset", "wps",
++};
++
++struct tplink_ledbar {
++	struct i2c_client *client;
++	struct mutex lock;
++	int effect;
++	char version[TPLINK_LEDBAR_VERSION_LEN - 1];
++};
++
++static bool tplink_ledbar_cmd_allowed(u8 cmd)
++{
++	return cmd == TPLINK_LEDBAR_CMD_VERSION ||
++	       cmd == TPLINK_LEDBAR_CMD_MODE ||
++	       (cmd >= TPLINK_LEDBAR_CMD_EFFECT(0) &&
++		cmd < TPLINK_LEDBAR_CMD_EFFECT(ARRAY_SIZE(tplink_ledbar_effects)));
++}
++
++static int tplink_ledbar_send(struct tplink_ledbar *ledbar, u8 cmd)
++{
++	int ret;
++
++	if (!tplink_ledbar_cmd_allowed(cmd))
++		return -EINVAL;
++
++	ret = i2c_master_send(ledbar->client, &cmd, 1);
++	if (ret < 0)
++		return ret;
++
++	return ret == 1 ? 0 : -EIO;
++}
++
++/* Read a reply, retrying while the microcontroller reports "not ready". */
++static int tplink_ledbar_recv(struct tplink_ledbar *ledbar, u8 *buf, int len)
++{
++	int i, ret;
++
++	for (i = 1; i <= 3; i++) {
++		ret = i2c_master_recv(ledbar->client, buf, len);
++		if (ret < 0)
++			return ret;
++		if (ret != len)
++			return -EIO;
++		if (buf[0] != TPLINK_LEDBAR_NOT_READY)
++			return 0;
++		msleep(10 * i);
++	}
++
++	return -ETIMEDOUT;
++}
++
++static int tplink_ledbar_query(struct tplink_ledbar *ledbar, u8 cmd,
++			       unsigned int delay_ms, u8 *buf, int len)
++{
++	int ret;
++
++	ret = tplink_ledbar_send(ledbar, cmd);
++	if (ret)
++		return ret;
++
++	msleep(delay_ms);
++
++	return tplink_ledbar_recv(ledbar, buf, len);
++}
++
++/* CRC-16/XMODEM: polynomial 0x1021, initial value 0 */
++static u16 tplink_ledbar_crc16(const u8 *buf, int len)
++{
++	u16 crc = 0;
++	int i;
++
++	while (len--) {
++		crc ^= *buf++ << 8;
++		for (i = 0; i < 8; i++)
++			crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
++	}
++
++	return crc;
++}
++
++static ssize_t effect_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct tplink_ledbar *ledbar = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", tplink_ledbar_effects[ledbar->effect]);
++}
++
++static ssize_t effect_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct tplink_ledbar *ledbar = dev_get_drvdata(dev);
++	int effect, ret;
++
++	effect = sysfs_match_string(tplink_ledbar_effects, buf);
++	if (effect < 0)
++		return effect;
++
++	mutex_lock(&ledbar->lock);
++	ret = tplink_ledbar_send(ledbar, TPLINK_LEDBAR_CMD_EFFECT(effect));
++	if (!ret)
++		ledbar->effect = effect;
++	mutex_unlock(&ledbar->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(effect);
++
++static ssize_t version_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct tplink_ledbar *ledbar = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", ledbar->version);
++}
++static DEVICE_ATTR_RO(version);
++
++static struct attribute *tplink_ledbar_attrs[] = {
++	&dev_attr_effect.attr,
++	&dev_attr_version.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(tplink_ledbar);
++
++static int tplink_ledbar_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	u8 buf[TPLINK_LEDBAR_VERSION_LEN];
++	struct tplink_ledbar *ledbar;
++	int ret;
++
++	ledbar = devm_kzalloc(dev, sizeof(*ledbar), GFP_KERNEL);
++	if (!ledbar)
++		return -ENOMEM;
++
++	ledbar->client = client;
++	/* the microcontroller plays "chase" from power-on until told otherwise */
++	ledbar->effect = TPLINK_LEDBAR_EFFECT_CHASE;
++
++	ret = devm_mutex_init(dev, &ledbar->lock);
++	if (ret)
++		return ret;
++
++	i2c_set_clientdata(client, ledbar);
++
++	ret = tplink_ledbar_query(ledbar, TPLINK_LEDBAR_CMD_MODE, 50, buf, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "mode query failed\n");
++	if (buf[0] != TPLINK_LEDBAR_MODE_APP)
++		return dev_err_probe(dev, -ENODEV,
++				     "not in application mode (0x%02x)\n", buf[0]);
++
++	ret = tplink_ledbar_query(ledbar, TPLINK_LEDBAR_CMD_VERSION, 500, buf,
++				  sizeof(buf));
++	if (ret)
++		return dev_err_probe(dev, ret, "version query failed\n");
++	if (tplink_ledbar_crc16(buf, sizeof(buf) - 2) !=
++	    ((buf[sizeof(buf) - 2] << 8) | buf[sizeof(buf) - 1]))
++		return dev_err_probe(dev, -EIO, "bad version checksum\n");
++
++	memcpy(ledbar->version, buf, sizeof(ledbar->version) - 1);
++	dev_info(dev, "TP-Link LED MCU %s\n", ledbar->version);
++
++	return 0;
++}
++
++static void tplink_ledbar_shutdown(struct i2c_client *client)
++{
++	struct tplink_ledbar *ledbar = i2c_get_clientdata(client);
++
++	/* stock shows "chase" while rebooting, unless the LEDs are switched off */
++	mutex_lock(&ledbar->lock);
++	if (ledbar->effect != TPLINK_LEDBAR_EFFECT_OFF)
++		tplink_ledbar_send(ledbar,
++				   TPLINK_LEDBAR_CMD_EFFECT(TPLINK_LEDBAR_EFFECT_CHASE));
++	mutex_unlock(&ledbar->lock);
++}
++
++static const struct i2c_device_id tplink_ledbar_id[] = {
++	{ "tplink-ledbar" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, tplink_ledbar_id);
++
++static const struct of_device_id tplink_ledbar_of_match[] = {
++	{ .compatible = "tplink,be550-ledbar" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tplink_ledbar_of_match);
++
++static struct i2c_driver tplink_ledbar_driver = {
++	.driver = {
++		.name = "tplink-ledbar",
++		.of_match_table = tplink_ledbar_of_match,
++		.dev_groups = tplink_ledbar_groups,
++	},
++	.probe = tplink_ledbar_probe,
++	.shutdown = tplink_ledbar_shutdown,
++	.id_table = tplink_ledbar_id,
++};
++module_i2c_driver(tplink_ledbar_driver);
++
++MODULE_DESCRIPTION("TP-Link Archer BE550 LED bar driver");
++MODULE_AUTHOR("Patrick Lawler <patricktlawler@gmail.com>");
++MODULE_LICENSE("GPL");

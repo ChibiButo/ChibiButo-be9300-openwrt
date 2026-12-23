@@ -1,0 +1,120 @@
+From e731770a90914291ce9a563727e19e96447719ed Mon Sep 17 00:00:00 2001
+From: Patrick Lawler <patricktlawler@gmail.com>
+Date: Mon, 28 Sep 2026 22:23:21 -0400
+Subject: [PATCH 2/6] qualcommbe: ipq95xx: fix QCA8084 clocks and EEE
+
+Two fixes needed for the QCA8084 quad-PHY on IPQ95xx boards, taken from
+the Xiaomi BE7000 work:
+
+- keep the QCA8084 AHB clocks running: mark the nsscc mdio/cnoc/ahb
+  clocks CLK_IS_CRITICAL so clk_disable_unused does not gate them,
+  which otherwise logs "stuck at 'on'" warnings.
+- disable EEE on the 10G-QXGMII link: with EEE active the link drops
+  large frames and logs RX CRC and fragment errors.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Patrick Lawler <patricktlawler@gmail.com>
+---
+ ...scc-qca8k-keep-QCA8084-AHB-clocks-on.patch | 48 +++++++++++++++++++
+ ...ca808x-disable-EEE-on-QCA8084-QXGMII.patch | 37 ++++++++++++++
+ 2 files changed, 85 insertions(+)
+ create mode 100644 target/linux/qualcommbe/patches-6.18/0363-clk-qcom-nsscc-qca8k-keep-QCA8084-AHB-clocks-on.patch
+ create mode 100644 target/linux/qualcommbe/patches-6.18/0364-net-phy-qca808x-disable-EEE-on-QCA8084-QXGMII.patch
+
+diff --git a/target/linux/qualcommbe/patches-6.18/0363-clk-qcom-nsscc-qca8k-keep-QCA8084-AHB-clocks-on.patch b/target/linux/qualcommbe/patches-6.18/0363-clk-qcom-nsscc-qca8k-keep-QCA8084-AHB-clocks-on.patch
+new file mode 100644
+index 0000000000..43122c4e6f
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0363-clk-qcom-nsscc-qca8k-keep-QCA8084-AHB-clocks-on.patch
+@@ -0,0 +1,48 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Igor Kravchenko <igor.kravchenko05@gmail.com>
++Date: Mon, 22 Jun 2026 18:40:00 +0000
++Subject: [PATCH] clk: qcom: nsscc-qca8k: keep QCA8084 AHB clocks on
++
++The QCA8084 NSS clock controller is registered before the QCA8084 PHY
++package driver claims its clocks. During clk_disable_unused(), the core
++tries to disable the AHB, CNOC AHB and MDIO AHB branches and the hardware
++keeps reporting them as enabled, resulting in boot warnings.
++
++Keep these infrastructure clocks enabled until their PHY package consumer
++is probed.
++
++Link: https://github.com/openwrt/openwrt/pull/24209
++Signed-off-by: Patrick Lawler <patricktlawler@gmail.com>
++---
++ drivers/clk/qcom/nsscc-qca8k.c | 6 +++---
++ 1 file changed, 3 insertions(+), 3 deletions(-)
++
++--- a/drivers/clk/qcom/nsscc-qca8k.c
+++++ b/drivers/clk/qcom/nsscc-qca8k.c
++@@ -1591,7 +1591,7 @@ static struct clk_branch nss_cc_ahb_clk
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IS_CRITICAL,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1663,7 +1663,7 @@ static struct clk_branch nss_cc_cnoc_ahb
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IS_CRITICAL,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1681,7 +1681,7 @@ static struct clk_branch nss_cc_mdio_ahb
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IS_CRITICAL,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
+diff --git a/target/linux/qualcommbe/patches-6.18/0364-net-phy-qca808x-disable-EEE-on-QCA8084-QXGMII.patch b/target/linux/qualcommbe/patches-6.18/0364-net-phy-qca808x-disable-EEE-on-QCA8084-QXGMII.patch
+new file mode 100644
+index 0000000000..25fe0e1ba9
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0364-net-phy-qca808x-disable-EEE-on-QCA8084-QXGMII.patch
+@@ -0,0 +1,37 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Igor Kravchenko <igor.kravchenko05@gmail.com>
++Date: Mon, 22 Jun 2026 18:40:00 +0000
++Subject: [PATCH] net: phy: qca808x: disable EEE on QCA8084 QXGMII links
++
++QCA8084 links running over the 10G-QXGMII package path can report
++MAC-facing RX CRC and fragment errors when EEE is negotiated with the
++link partner. On a Xiaomi BE7000 WAN link, clearing the copper PHY EEE
++advertisement register and restarting autoneg stopped the raw XGMAC RX
++CRC/fragment counters from increasing, including under burst ping
++traffic.
++
++Disable EEE for QCA8084 PHYs using the 10G-QXGMII interface through
++phylib so that EEE modes are not advertised or re-enabled from userspace.
++
++Signed-off-by: Igor Kravchenko <igor.kravchenko05@gmail.com>
++---
++ drivers/net/phy/qcom/qca808x.c | 10 +++++++++-
++ 1 file changed, 9 insertions(+), 1 deletion(-)
++
++--- a/drivers/net/phy/qcom/qca808x.c
+++++ b/drivers/net/phy/qcom/qca808x.c
++@@ -977,6 +977,14 @@ static int qca8084_config_init(struct ph
++ 	else
++ 		qca808x_fill_possible_interfaces(phydev);
++ 
+++	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
+++		/* EEE negotiated on the copper side can disturb the QCA8084
+++		 * QXGMII/XGMAC RX path, showing up as raw XGMAC CRC and
+++		 * fragment errors. Keep QXGMII package links out of EEE.
+++		 */
+++		phy_disable_eee(phydev);
+++	}
+++
++ 	/* Configure the ADC to convert the signal using falling edge
++ 	 * instead of the default rising edge.
++ 	 */
